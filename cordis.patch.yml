@@ -1,0 +1,8 @@
+# DSH SSH 授权桥的 bundle patch：在空的 profile 根上插入插件行。
+#
+# 插件是 Host 侧实现（lib/index.js），监听一个 unix socket，把沙箱外授权代理
+# 送来的 SSH 授权请求翻译成一条 DSH approval 请求。桌面 Web UI 与手机端
+# DSH-GO 看到的是同一张审批卡。
+- insert:
+    - id: ssh-approve-bridge
+      name: dsh-ssh-approve-bridge

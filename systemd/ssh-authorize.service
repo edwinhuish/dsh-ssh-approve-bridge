@@ -1,0 +1,42 @@
+# DSH 的 SSH 授权代理（沙箱里的 AI 用 ssh/git 时必须由人放行）。
+#
+# 为什么要它：DSH 的 bash 工具跑在 bubblewrap 沙箱里，SSH 客户端一启动就会被
+# 系统级 ssh_config 的属主检查拒掉，而且 AI 不该自己决定连哪台机器。
+# 这个守护进程跑在**沙箱之外**，监听一个 0600 的 unix socket：
+#   沙箱 ssh/git ──ProxyCommand──► socket ──► 本守护进程
+#                                                ├─ 把请求转给 DSH 的授权桥插件
+#                                                │  （~/.dsh/profiles/<profile>/plugins/
+#                                                │    ssh-approve-bridge），由它发一条 DSH 审批
+#                                                ├─ 桌面 Web UI 与手机端 DSH-GO 都能回答
+#                                                ├─ 允许 → 用**裸 TCP 中继**到目标
+#                                                └─ 拒绝 → 立刻回一个假的 SSH 横幅，连接失败
+#
+# 本代理**不弹窗**：弹窗只出现在电脑上，手机端点不到，等于把手机用户锁在门外。
+# 没人应答一律拒绝（fail-closed）。
+#
+# 绑在 graphical-session.target 上：登录桌面后才起，注销时随之停掉。
+
+[Unit]
+Description=DSH SSH 授权代理（AI 的 ssh/git 需人工放行）
+Documentation=file:%h/.dsh/ssh-authorize/README.md
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.dsh/ssh-authorize/start.sh
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=10
+Environment=PYTHONUNBUFFERED=1
+# 代理只连 unix socket 与 TCP，不需要图形会话；DISPLAY / WAYLAND_DISPLAY /
+# DBUS_SESSION_BUS_ADDRESS 由用户管理器继承，这里不硬编码。
+NoNewPrivileges=true
+ProtectSystem=full
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictRealtime=true
+
+[Install]
+WantedBy=graphical-session.target

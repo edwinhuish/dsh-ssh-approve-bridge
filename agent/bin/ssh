@@ -1,0 +1,20 @@
+#!/bin/sh
+# DSH 沙箱内的 ssh 包装：所有 ssh 调用（git 也会调它）都改走授权代理。
+#   -F <config>        : 跳过 /etc/ssh/ssh_config（沙箱里它属主显示为 nobody，ssh 会拒绝读），
+#                        并且只用 gpg-agent 里的身份，不碰磁盘上的 ~/.ssh/id_rsa
+#   -o ProxyCommand=...: 连到授权守护进程，由人点确认后才真正建立连接
+#
+# 远端命令从 argv 里取：OpenSSH 客户端**不会**把 SSH_ORIGINAL_COMMAND 传给
+# ProxyCommand（那是服务端的变量），但 git 会把远端命令作为一个参数传进来：
+#   ssh [选项] 主机 'git-receive-pack '\''仓库'\'''
+# 找到它并交给授权守护进程，守护进程据此做白名单判断。
+cmd=""
+for a in "$@"; do
+  case "$a" in
+    git-upload-pack*|git-receive-pack*) cmd="$a"; break ;;
+  esac
+done
+DSH_SSH_REMOTE_COMMAND="$cmd" exec /usr/bin/ssh \
+  -F /home/edwin/.dsh/ssh-authorize/ssh/agent-only.config \
+  -o ProxyCommand="python3 /home/edwin/.dsh/ssh-authorize/client.py %h %p" \
+  "$@"
