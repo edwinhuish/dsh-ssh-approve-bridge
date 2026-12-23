@@ -11,12 +11,16 @@ HOME_DIR="${HOME:?需要 HOME}"
 SRC="$(cd "$(dirname "$0")" && pwd)"
 DEST="${HOME_DIR}/.dsh/ssh-authorize"
 
-mkdir -p "${DEST}/bin" "${DEST}/ssh"
+mkdir -p "${DEST}/bin" "${DEST}/ssh" "${DEST}/gnupg-sock" "${DEST}/reg" "${DEST}/mask"
+install -m 700 "${SRC}/agent/agent_proxy.py" "${DEST}/agent_proxy.py"
 install -m 700 "${SRC}/agent/daemon.py" "${DEST}/daemon.py"
 install -m 700 "${SRC}/agent/client.py" "${DEST}/client.py"
 install -m 700 "${SRC}/agent/start.sh" "${DEST}/start.sh"
 install -m 700 "${SRC}/agent/bin/ssh" "${DEST}/bin/ssh"
 install -m 600 "${SRC}/agent/ssh/agent-only.config" "${DEST}/ssh/agent-only.config"
+# 遮蔽 bind 的源：空文件与目录必须先存在，runnerCommand 才能引用它们
+: > "${DEST}/mask/empty"
+chmod 700 "${DEST}/gnupg-sock"
 
 mkdir -p "${HOME_DIR}/.config/systemd/user"
 install -m 644 "${SRC}/systemd/ssh-authorize.service" \

@@ -1,46 +1,50 @@
 #!/usr/bin/env python3
-"""DSH 的 SSH 授权代理（**在沙箱之外**运行）。
+"""DSH 的 SSH 传输守护进程（**在沙箱之外**运行）。
 
-AI 在 DSH 沙箱里执行 ssh / git 时，会经由 ssh 的 `-o ProxyCommand` 连到这个守护进程：
+职责只有两件：登记 + 裸 TCP 中继。**判权不在这里**——真正的闸门是
+agent_proxy.py 里的签名请求过滤（见它的文档），这个进程只是把
+「这次连接是谁发起的、要连哪里」登记给闸门，然后搬字节：
 
-    沙箱 ssh/git ──ProxyCommand──► unix socket ──► 本守护进程
-                                                        ├─ 把请求转给 DSH 的授权桥
-                                                        │  （~/.dsh/profiles/desktop/plugins/
-                                                        │    ssh-approve-bridge），由它发起一条
-                                                        │    DSH approval 请求
-                                                        ├─ 桌面 Web UI 与手机端 DSH-GO 都能回答
-                                                        ├─ 允许 → 用**裸 TCP 中继**到目标
-                                                        └─ 拒绝 → 立刻回一个假的 SSH 横幅，连接失败
+    沙箱 ssh ──ProxyCommand──► 本守护进程（数据通道 + 登记来源）
+    沙箱 ssh ──agent socket──► agent_proxy.py（签名在这里过 DSH 审批）
 
-为什么走 DSH 的审批通道：手机端 DSH-GO 通过 DS Harness Remote 连接，只能看见 DSH 自己的
-`approval/request` waterfall。守护进程自己弹的窗在电脑上，手机点不到——所以这里**不弹窗**，
-一律转成 DSH 审批；没人应答就拒绝（fail-closed）。
+流程：
+  1. client.py 连进来，第一行 header：host \t port \t cmdline \t session_id
+  2. SO_PEERCRED 拿到 client.py 的宿主 pid，/proc/<pid>/stat 的 PPid
+     找到 ssh 的 pid——签名的是 ssh 自己，agent 侧看到的是它，所以
+     登记键必须是 ssh 的 pid 而不是 client.py 的
+  3. 把 {ssh_pid, host, port, command, sessionId} 登记给 agent_proxy；
+     CREATE-only——登记不上（重复、registry 不在）就断连。与其让 ssh
+     走到签名那一步才被拒，不如现在就死：没有登记的签名一定被拒
+  4. 登记成功 → 无条件中继到目标。中继不判权：签名过不了闸，这条
+     连接拿不到任何认证，只是一条没人能用的 TCP
+
+日志行：REQ（连接进来）、REG（登记成功）、REG-FAIL（登记失败，断连）、
+TRANSPORT（中继建立）。agent 侧的行带 AGENT-/SIGN- 前缀，见 agent_proxy.py。
 
 环境变量：
-  DSH_SSH_AUTH_SOCK       socket 路径（默认 ~/.dsh/ssh-authorize/authorize.sock）
-  DSH_SSH_APPROVE_SOCK    DSH 授权桥的 socket（默认 ~/.dsh/ssh-authorize/approve.sock）
-  DSH_SSH_AUTH_ALLOWED    允许的原始命令片段，逗号分隔（默认只放行 git 的两个传输子命令）
-  DSH_SSH_AUTH_LOG        授权流水日志路径
+  DSH_SSH_AUTH_SOCK     socket 路径（默认 ~/.dsh/ssh-authorize/authorize.sock）
+  DSH_SSH_REGISTRY_SOCK agent_proxy 的登记 socket（默认 agent-registry.sock）
+  DSH_SSH_AUTH_LOG      授权流水日志路径
 """
 import json
 import os
 import socket
-import sys
+import struct
 import threading
 import time
 from pathlib import Path
 
 HOME = Path.home()
 SOCK = os.environ.get("DSH_SSH_AUTH_SOCK", str(HOME / ".dsh/ssh-authorize/authorize.sock"))
-APPROVE_SOCK = os.environ.get("DSH_SSH_APPROVE_SOCK",
-                              str(HOME / ".dsh/ssh-authorize/approve.sock"))
-ALLOWED = [s.strip() for s in os.environ.get(
-    "DSH_SSH_AUTH_ALLOWED", "git-upload-pack,git-receive-pack").split(",") if s.strip()]
+REGISTRY_SOCK = os.environ.get(
+    "DSH_SSH_REGISTRY_SOCK",
+                                str(HOME / ".dsh/ssh-authorize/reg/agent-registry.sock"))
 LOG = os.environ.get("DSH_SSH_AUTH_LOG", str(HOME / ".dsh/ssh-authorize/authorize.log"))
 
 
 def log(message):
-    """每个请求都留痕：谁、什么时候、连哪里、批没批。"""
+    """每个请求都留痕：谁、什么时候、连哪里、登记给没给。"""
     try:
         with open(LOG, "a", encoding="utf-8") as f:
             f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {message}\n")
@@ -48,53 +52,59 @@ def log(message):
         pass
 
 
-def ask(host, port, cmdline, session_id):
-    """把请求交给 DSH 的授权桥，等它把审批结果转回来。
+def peer_pid(conn):
+    """unix socket 对端的宿主 pid。拿不到就当不可信连接处理。"""
+    try:
+        cred = conn.getsockopt(socket.SOL_SOCKET, 17, 12)  # SO_PEERCRED
+        pid, _, _ = struct.unpack("3i", cred)
+        return pid if pid > 0 else None
+    except (OSError, struct.error):
+        return None
 
-    返回 True 表示允许这一次。授权桥不可用、没人应答、结果不是「允许」——一律拒绝。
 
-    这里**不弹窗**：弹窗只会在电脑上出现，手机端看不到，等于把手机用户锁在门外。
-    """
+def parent_pid(pid):
+    """/proc/<pid>/stat 的第 4 字段。comm 可能带空格，从最后一个 ')' 之后数。"""
+    try:
+        with open(f"/proc/{pid}/stat", encoding="utf-8") as f:
+            data = f.read()
+        return int(data[data.rindex(")") + 2:].split()[1])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def register(ssh_pid, host, port, cmdline, session_id):
+    """把这次连接登记给 agent_proxy 的签名闸门。成功才放行中继。"""
     request = json.dumps({
+        "op": "register",
+        "ssh_pid": ssh_pid,
         "host": host,
         "port": port,
         "command": cmdline,
         "sessionId": session_id,
     }, ensure_ascii=False)
-
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-            s.settimeout(300)
-            s.connect(APPROVE_SOCK)
+            s.settimeout(10)
+            s.connect(REGISTRY_SOCK)
             s.sendall((request + "\n").encode())
-            buffer = b""
-            while b"\n" not in buffer:
-                chunk = s.recv(65536)
-                if not chunk:
-                    break
-                buffer += chunk
+            reply = s.recv(4096)
     except OSError as e:
-        log(f"APPROVE-FAIL {host}:{port} {e}")
+        log(f"REG-FAIL {host}:{port} registry 不可达 {e}")
         return False
-
-    line = buffer.split(b"\n", 1)[0].decode("utf-8", "replace").strip()
-    if not line:
-        log(f"APPROVE-EMPTY {host}:{port}")
+    if not reply.startswith(b"ok"):
+        log(f"REG-FAIL {host}:{port} registry 拒绝：{reply[:120]!r}")
         return False
-    try:
-        reply = json.loads(line)
-    except ValueError:
-        log(f"APPROVE-BADJSON {host}:{port} {line[:120]}")
-        return False
-
-    allowed = reply.get("outcome") == "allowed"
-    log(f"APPROVE {host}:{port} session={session_id or '(无)'} "
-        f"-> {reply.get('approval', reply.get('outcome'))}")
-    return allowed
+    log(f"REG {host}:{port} ssh_pid={ssh_pid} session={session_id or '(无)'}")
+    return True
 
 
 def handle(conn):
     with conn:
+        peer = peer_pid(conn)
+        if peer is None:
+            return
+        ssh_pid = parent_pid(peer)
+
         # 第一行：host \t port \t 原始命令 \t DSH 会话 id
         header = b""
         try:
@@ -111,23 +121,19 @@ def handle(conn):
             return
         host, port, cmdline = parts[0], parts[1], parts[2]
         session_id = parts[3] if len(parts) > 3 else ""
-
-        by_list = (not ALLOWED) or any(a in cmdline for a in ALLOWED)
         log(f"REQ  {host}:{port} cmd={cmdline or '(交互式登录)'} "
-            f"session={session_id or '(无)'} 白名单={by_list}")
-        allowed = ask(host, port, cmdline, session_id) if by_list else False
-        log(f"{'ALLOW' if allowed else 'DENY '} {host}:{port} cmd={cmdline or '(交互式登录)'}")
-        if not allowed:
-            try:
-                conn.sendall(b"SSH-2.0-DSH-authorization-denied\r\n")
-            except OSError:
-                pass
+            f"session={session_id or '(无)'} client_pid={peer}")
+
+        if ssh_pid is None or not register(ssh_pid, host, port, cmdline, session_id):
+            # 没登记成，就不给它一条能走到签名的连接。直接断，
+            # ssh 会看到 "Connection closed"，比假横幅少一层误导。
+            log(f"DENY {host}:{port} 登记失败（ssh_pid={ssh_pid}），断连")
             return
 
         # 建立到目标的裸 TCP 连接，再把字节原样中继。
         # 不在这里再套一层 ssh：那次认证是多余的，而且会以 edwin@host 的身份
         # 去连目标（GitHub 只认 git@），报 "Permission denied (publickey)"。
-        # 真正的认证由沙箱里那个 ssh 用 gpg-agent 的密钥完成。
+        # 真正的认证由沙箱里那个 ssh 完成，签名走 agent_proxy 的闸门。
         try:
             upstream = socket.create_connection((host, int(port)), timeout=30)
         except (OSError, ValueError) as e:
@@ -182,9 +188,8 @@ def main():
     srv.bind(SOCK)
     os.chmod(SOCK, 0o600)
     srv.listen(16)
-    print(f"ssh-authorize 守护进程已启动：{SOCK}", flush=True)
-    print(f"放行的原始命令：{ALLOWED or '（全部）'}", flush=True)
-    print(f"DSH 授权桥：{APPROVE_SOCK}", flush=True)
+    print(f"ssh-authorize 传输守护进程已启动：{SOCK}", flush=True)
+    print(f"登记到签名闸门：{REGISTRY_SOCK}", flush=True)
     while True:
         try:
             conn, _ = srv.accept()

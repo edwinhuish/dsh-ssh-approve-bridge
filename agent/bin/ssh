@@ -1,19 +1,38 @@
 #!/bin/sh
-# DSH 沙箱内的 ssh 包装：所有 ssh 调用（git 也会调它）都改走授权代理。
+# DSH 沙箱内的 ssh 包装：所有 ssh 调用（git、scp、交互式登录都算）都改走授权代理。
 #   -F <config>        : 跳过 /etc/ssh/ssh_config（沙箱里它属主显示为 nobody，ssh 会拒绝读），
 #                        并且只用 gpg-agent 里的身份，不碰磁盘上的 ~/.ssh/id_rsa
 #   -o ProxyCommand=...: 连到授权守护进程，由人点确认后才真正建立连接
 #
-# 远端命令从 argv 里取：OpenSSH 客户端**不会**把 SSH_ORIGINAL_COMMAND 传给
-# ProxyCommand（那是服务端的变量），但 git 会把远端命令作为一个参数传进来：
-#   ssh [选项] 主机 'git-receive-pack '\''仓库'\'''
-# 找到它并交给授权守护进程，守护进程据此做白名单判断。
+# 远端命令提取（只用于审批卡展示与免审批清单匹配，不做安全判断）：
+#   - git 的传输子命令（git-upload-pack / git-receive-pack）原样上报；
+#   - 其余调用尽力拼出「目标主机之后」的参数当命令：带值的选项跳过其后那一个参数，
+#     第一个不带值的参数是目标，剩下的就是远端命令；一个都没有就是交互式登录。
+#   - 拿不到命令也不再静默失败：守护进程对空命令同样发 DSH 审批，由人决定。
 cmd=""
 for a in "$@"; do
   case "$a" in
     git-upload-pack*|git-receive-pack*) cmd="$a"; break ;;
   esac
 done
+
+if [ -z "$cmd" ]; then
+  skip=0
+  dest_seen=0
+  remote=""
+  for a in "$@"; do
+    if [ "$skip" -eq 1 ]; then skip=0; continue; fi
+    case "$a" in
+      # ssh 里「下一个参数属于它」的选项：跳过其值，防止把 -p 22 的 22 当成命令
+      -b|-B|-c|-D|-E|-F|-I|-i|-J|-l|-m|-O|-o|-p|-Q|-R|-S|-W|-w) skip=1; continue ;;
+      -*) continue ;;
+    esac
+    if [ "$dest_seen" -eq 0 ]; then dest_seen=1; continue; fi
+    remote="${remote:+$remote }$a"
+  done
+  cmd="$remote"
+fi
+
 DSH_SSH_REMOTE_COMMAND="$cmd" exec /usr/bin/ssh \
   -F /home/edwin/.dsh/ssh-authorize/ssh/agent-only.config \
   -o ProxyCommand="python3 /home/edwin/.dsh/ssh-authorize/client.py %h %p" \
