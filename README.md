@@ -96,3 +96,17 @@ sh install.sh
 | `APPROVE-FAIL ... No such file or directory` | 插件没起来：`approve.sock` 不存在。检查 profile patch 与宿主是否重启过 |
 | `APPROVE-BADJSON` | 桥协议两端版本不一致：代理与插件来自不同副本 |
 | 审批卡不出现 | 会话 id 为空（`DSH_SESSION_ID` 没注入），或会话已结束（`unknown session`） |
+
+## 已知边界：提权调用绕过代理
+
+授权代理只在**沙箱内**生效。DSH 的 bash 工具在沙箱里跑，PATH 首位是
+`~/.dsh/ssh-authorize/bin`（`bin/ssh` 包装），所以沙箱内的 `ssh` / `git` 都会走代理。
+
+提权（`danger-full-access`）的 bash 调用跑在**沙箱之外**，PATH 里没有那个目录，
+`ssh` 解析到系统的 `/usr/bin/ssh`，**直连目标，不经过任何审批**。
+
+判定方法：提权调用成功后，授权日志 `~/.dsh/ssh-authorize/authorize.log` 里
+**没有**对应的 `REQ` 记录。
+
+这是当前有意保留的状态：包装放进用户级 PATH 会让你手动用 `ssh` 也要逐次审批。
+若将来要收口，把 `bin/ssh` 软链到 `~/.local/bin/ssh` 即可。
